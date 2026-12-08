@@ -1,0 +1,201 @@
+name: knowbase-ai
+
+x-backend-environment: &backend-environment
+  APP_ENV: ${APP_ENV:-development}
+  FRONTEND_URL: http://localhost:${FRONTEND_PORT:-3000}
+  BACKEND_URL: http://localhost:${BACKEND_PORT:-8000}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-knowbase}:${POSTGRES_PASSWORD:?Run scripts/setup-env.ps1}@postgres:5432/${POSTGRES_DB:-knowbase}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  QDRANT_URL: http://qdrant:6333
+  QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+  MINIO_ENDPOINT: minio:9000
+  MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-knowbase-local}
+  MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Run scripts/setup-env.ps1}
+  MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-documents}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Run scripts/setup-env.ps1}
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  LLM_MODEL: ${LLM_MODEL:-}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-openai}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+  EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1536}
+  RAG_CHUNK_SIZE: ${RAG_CHUNK_SIZE:-500}
+  RAG_CHUNK_OVERLAP: ${RAG_CHUNK_OVERLAP:-100}
+  RAG_TOP_K: ${RAG_TOP_K:-8}
+  RAG_MAX_CONTEXT_TOKENS: ${RAG_MAX_CONTEXT_TOKENS:-6000}
+  RAG_MAX_OUTPUT_TOKENS: ${RAG_MAX_OUTPUT_TOKENS:-1200}
+  HYBRID_SEARCH_ENABLED: ${HYBRID_SEARCH_ENABLED:-false}
+  RERANKING_ENABLED: ${RERANKING_ENABLED:-false}
+  MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-25}
+  MAX_FILES_PER_UPLOAD: ${MAX_FILES_PER_UPLOAD:-10}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-knowbase}
+      POSTGRES_DB: ${POSTGRES_DB:-knowbase}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/setup-env.ps1}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-56379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.18.0
+    ports:
+      - "127.0.0.1:${QDRANT_HTTP_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+    # Its minimal image has no curl/wget. Backend readiness probes the real API.
+
+  minio:
+    image: knowbase-ai-minio:local
+    build:
+      context: infrastructure/minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-knowbase-local}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?Run scripts/setup-env.ps1}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  minio-initializer:
+    image: knowbase-ai-backend:local
+    build:
+      context: backend
+      target: base
+    environment: *backend-environment
+    command: ["python", "-m", "scripts.init_storage"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+  migrate:
+    image: knowbase-ai-backend:local
+    build:
+      context: backend
+      target: base
+    profiles: ["tools"]
+    environment: *backend-environment
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend-tests:
+    image: knowbase-ai-tests:local
+    build:
+      context: backend
+      target: test
+    profiles: ["tools"]
+    environment:
+      <<: *backend-environment
+      APP_ENV: test
+      TEST_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-knowbase}:${POSTGRES_PASSWORD:?Run scripts/setup-env.ps1}@postgres:5432/${POSTGRES_DB:-knowbase}
+      QDRANT_TEST_URL: http://qdrant:6333
+      TEST_REDIS_URL: redis://redis:6379/15
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  backend:
+    image: knowbase-ai-backend:local
+    build:
+      context: backend
+      target: base
+    environment: *backend-environment
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      minio-initializer:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=8)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 20s
+      retries: 5
+    restart: unless-stopped
+
+  celery-worker:
+    image: knowbase-ai-backend:local
+    build:
+      context: backend
+      target: base
+    environment: *backend-environment
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "--loglevel=INFO"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: frontend
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
+  minio_data:

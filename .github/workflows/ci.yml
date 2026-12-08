@@ -1,0 +1,87 @@
+name: Validation
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: knowbase_test
+          POSTGRES_PASSWORD: disposable_test_password
+          POSTGRES_DB: knowbase_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U knowbase_test -d knowbase_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      qdrant:
+        image: qdrant/qdrant:v1.18.0
+        ports:
+          - 6333:6333
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      APP_ENV: test
+      TEST_DATABASE_URL: postgresql+psycopg://knowbase_test:disposable_test_password@127.0.0.1:5432/knowbase_test
+      QDRANT_TEST_URL: http://127.0.0.1:6333
+      TEST_REDIS_URL: redis://127.0.0.1:6379/15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - run: python -m pip install --no-deps --no-build-isolation -e .
+      - run: ruff check app scripts tests migrations
+      - run: ruff format --check app scripts tests migrations
+      - run: pytest -q
+      - run: alembic upgrade head --sql
+      - run: python -m scripts.export_contracts
+      - run: git diff --exit-code -- ../docs/openapi.json ../frontend/types/enums.generated.ts
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  containers:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: disposable_ci_database_password
+      MINIO_SECRET_KEY: disposable_ci_storage_password
+      JWT_SECRET_KEY: disposable_ci_signing_secret_at_least_32_characters
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose --env-file .env.example config --quiet
+      - run: docker compose --env-file .env.example build backend frontend minio
